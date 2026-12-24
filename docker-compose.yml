@@ -1,0 +1,15 @@
+services:
+  edge-device-1:
+    build: .
+    container_name: edge-device-1
+    restart: unless-stopped
+
+  edge-device-2:
+    build: .
+    container_name: edge-device-2
+    restart: unless-stopped
+
+  edge-device-3:
+    build: .
+    container_name: edge-device-3
+    restart: unless-stopped

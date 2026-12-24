@@ -3,13 +3,16 @@ services:
     build: .
     container_name: edge-device-1
     restart: unless-stopped
+    command: ["python", "-c", "import time; time.sleep(10**9)"]
 
   edge-device-2:
     build: .
     container_name: edge-device-2
     restart: unless-stopped
+    command: ["python", "-c", "import time; time.sleep(10**9)"]
 
   edge-device-3:
     build: .
     container_name: edge-device-3
     restart: unless-stopped
+    command: ["python", "-c", "import time; time.sleep(10**9)"]

@@ -1,18 +1,41 @@
 services:
+  federated-server:
+    build: .
+    container_name: federated-server
+    command: ["python", "-m", "communication.server"]
+    ports:
+      - "5000:5000"
+    restart: unless-stopped
+
   edge-device-1:
     build: .
     container_name: edge-device-1
-    restart: unless-stopped
-    command: ["python", "-c", "import time; time.sleep(10**9)"]
+    environment:
+      CLIENT_ID: client_1
+      SERVER_HOST: federated-server
+    command: ["python", "-m", "communication.client"]
+    depends_on:
+      - federated-server
+    restart: "no"
 
   edge-device-2:
     build: .
     container_name: edge-device-2
-    restart: unless-stopped
-    command: ["python", "-c", "import time; time.sleep(10**9)"]
+    environment:
+      CLIENT_ID: client_2
+      SERVER_HOST: federated-server
+    command: ["python", "-m", "communication.client"]
+    depends_on:
+      - federated-server
+    restart: "no"
 
   edge-device-3:
     build: .
     container_name: edge-device-3
-    restart: unless-stopped
-    command: ["python", "-c", "import time; time.sleep(10**9)"]
+    environment:
+      CLIENT_ID: client_3
+      SERVER_HOST: federated-server
+    command: ["python", "-m", "communication.client"]
+    depends_on:
+      - federated-server
+    restart: "no"

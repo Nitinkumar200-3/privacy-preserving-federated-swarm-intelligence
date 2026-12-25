@@ -19,9 +19,10 @@ Implement privacy-preserving mechanisms for federated learning.
 | CKKS encryption / decryption (TenSEAL) | `encryption.py` | Implemented and tested |
 | Encrypted weighted FedAvg | `fhe_aggregation.py` | Implemented and tested |
 | Input validation and error handling | `encryption.py`, `fhe_aggregation.py` | Implemented and tested |
-| Unit tests | `tests/` | 63 tests, all passing locally |
-| Differential privacy | `differential_privacy.py` | Not started (empty file) |
-| Gradient quantization / sparsification | `optimization.py` | Not started (empty file) |
+| Differential privacy (clipping + Gaussian noise) | `differential_privacy.py` | Implemented and tested (formal privacy accounting pending) |
+| Gradient quantization (symmetric uniform, 2-32 bits) | `optimization.py` | Implemented and tested |
+| Gradient sparsification (Top-K) | `optimization.py` | Implemented and tested |
+| Unit tests | `tests/` | 175 tests, all passing locally |
 
 ## Implemented Features
 
@@ -69,7 +70,7 @@ differ from the plaintext values by about 1e-6. Tests use a tolerance of `1e-4`.
   ```
 - Only the encrypted aggregate should be decrypted, never individual client updates.
 - Encryption hides the update values from the server, but the *decrypted
-  aggregate* can still leak information. Differential privacy (planned) addresses this.
+  aggregate* can still leak information. Differential privacy (`differential_privacy.py`) reduces this risk.
 
 ## Requirements
 - Python 3.12 (tested on 3.12.0)
@@ -95,8 +96,13 @@ Test files:
   clients, server-side aggregation with a public context, known-value weighted
   averages, order and scale invariance, vectors larger than one ciphertext,
   invalid inputs.
+- `tests/test_differential_privacy.py`: gradient clipping, noise scale,
+  Gaussian noise output, invalid privacy parameters.
+- `tests/test_optimization.py`: quantization correctness, bit widths 2-32,
+  negative and zero values, Top-K correctness, shape preservation, invalid inputs.
 
-Latest local result: `63 passed`.
+Latest local result (all Module 2 tests): `175 passed`
+(encryption 29, aggregation 34, differential privacy 6, optimization 106).
 
 ## Demo: Sample Input / Output
 
@@ -139,8 +145,11 @@ print(decrypt_model_weights(ctx, encrypted_avg))  # ~[0.25, 0.35]
 ```
 
 ## Remaining Tasks
-- [ ] Differential privacy (`differential_privacy.py`): gradient clipping and Gaussian/Laplace noise.
-- [ ] Gradient quantization and sparsification (`optimization.py`).
+- [x] Differential privacy (`differential_privacy.py`): L2 clipping and Gaussian noise.
+- [ ] Differential privacy: formal privacy accounting across rounds.
+- [x] Gradient quantization and sparsification (`optimization.py`).
+- [ ] Error feedback (carry the sparsification residual into the next round).
+- [ ] Decide how compression combines with CKKS encryption and DP in the client pipeline.
 - [ ] Key management: distributing the public context and keeping the secret key off the server.
 - [ ] Check that all client updates share the same encryption context
       (currently the caller's responsibility).
@@ -173,3 +182,82 @@ Test Results:
 
 Note: Formal privacy accounting and end-to-end
 privacy guarantees are pending.
+
+## Gradient Quantization and Sparsification (`optimization.py`)
+
+### Quantization: symmetric uniform
+- `quantize_gradients(gradients, num_bits=8)` returns `(levels, scale)`:
+  ```text
+  q_max  = 2**(num_bits - 1) - 1
+  scale  = max(|x|) / q_max
+  levels = clip(round(x / scale), -q_max, q_max)
+  ```
+- `dequantize_gradients(levels, scale)` returns `levels * scale` (float64).
+- Bit width is configurable from 2 to 32. Levels are stored in the smallest
+  signed integer type that fits: `int8` up to 8 bits, `int16` up to 16, `int32` up to 32.
+- Zero maps exactly to level 0, and negative values keep their sign.
+  The grid is symmetric (`quantize(-x) == -quantize(x)`).
+- All-zero input: levels are all 0 and the scale is `1.0`, so nothing is divided by zero.
+- Error bound: each restored value is within `scale / 2` of the original.
+- Works on arrays of any shape. The output has the input's shape, and the input is not modified.
+- 2-bit quantization gives ternary levels `{-1, 0, 1}`.
+
+### Sparsification: Top-K by magnitude
+- `top_k_sparsify(gradients, sparsity_ratio=0.9)` returns `(sparse, mask)`:
+  keeps the `k = max(1, ceil(n * (1 - sparsity_ratio)))` largest-magnitude
+  entries and sets the rest to zero.
+- `sparsity_ratio` is the fraction of entries dropped, in `[0, 1)`.
+  `0` keeps everything. At least one entry is always kept.
+- Top-K is chosen across the whole tensor (not per row), and the output
+  `sparse` and boolean `mask` have the input's shape.
+- Negative values are ranked by magnitude. Ties are broken by position
+  (earlier entries win), so results are deterministic.
+- `gradients - sparse` is the dropped residual, for future error feedback.
+
+### Error handling
+| Input problem | Error |
+|---|---|
+| Empty gradients or empty quantized levels | `ValueError` |
+| NaN or infinite gradients | `ValueError` |
+| `num_bits` outside 2-32 | `ValueError` |
+| `sparsity_ratio` outside `[0, 1)`, NaN or infinite | `ValueError` |
+| `scale` zero, negative, NaN or infinite | `ValueError` |
+| `None`, strings, booleans, complex numbers, ragged nested lists | `TypeError` |
+| Non-integer `num_bits` (e.g. `8.0`, `"8"`, `True`) | `TypeError` |
+| Non-integer levels passed to `dequantize_gradients` | `TypeError` |
+
+### Testing
+
+```bash
+python -m pytest module2_privacy/tests/test_optimization.py -v
+```
+
+Result: 106 passed. The full Module 2 suite (`python -m pytest module2_privacy/tests`) gives 175 passed.
+
+### Demo
+
+```bash
+python module2_privacy/optimization.py
+```
+
+On a synthetic 4x5 gradient (seed 0), the actual output includes:
+```text
+8-bit quantization: dtype=int8, scale=0.001831, max error=0.000887 (bound scale/2=0.000915)
+4-bit quantization: dtype=int8, scale=0.033215, max error=0.013210 (bound scale/2=0.016607)
+2-bit quantization: dtype=int8, scale=0.232503, max error=0.107912 (bound scale/2=0.116252)
+Top-K sparsification (sparsity 0.75): kept 5 of 20 values, shape (4, 5)
+```
+
+### Usage
+
+```python
+from optimization import quantize_gradients, dequantize_gradients, top_k_sparsify
+
+sparse, mask = top_k_sparsify(gradients, sparsity_ratio=0.9)  # keep top 10%
+levels, scale = quantize_gradients(sparse, num_bits=8)         # send levels + scale
+restored = dequantize_gradients(levels, scale)                 # receiver side
+```
+
+Note: these are lossy compressions. Quantized integer levels are not directly
+compatible with CKKS encryption, so dequantize before calling `encrypt_model_weights`.
+How compression, DP and encryption are ordered in the client pipeline is still to be decided.

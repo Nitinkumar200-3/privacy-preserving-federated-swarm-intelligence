@@ -146,3 +146,30 @@ print(decrypt_model_weights(ctx, encrypted_avg))  # ~[0.25, 0.35]
       (currently the caller's responsibility).
 - [ ] Integration with Module 1 (client training) and Module 3 (swarm / orchestration) interfaces.
 - [ ] Performance benchmarks (encryption time, ciphertext size, aggregation time vs. number of clients).
+
+## Differential Privacy
+
+Implemented basic Differential Privacy mechanisms:
+
+- L2 Gradient Clipping
+- Gaussian Noise Addition
+- Epsilon and Delta Configuration
+- Noise Scale Calculation
+- Input Validation and Error Handling
+
+### Testing
+
+Run Differential Privacy tests:
+
+```bash
+python -m pytest module2_privacy/tests/test_differential_privacy.py -v
+```
+
+Test Results:
+- 6 test cases passed.
+- Gradient clipping validated.
+- Gaussian noise generation validated.
+- Invalid privacy parameter handling validated.
+
+Note: Formal privacy accounting and end-to-end
+privacy guarantees are pending.

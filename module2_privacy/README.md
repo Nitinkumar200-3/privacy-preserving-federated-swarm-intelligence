@@ -22,7 +22,9 @@ Implement privacy-preserving mechanisms for federated learning.
 | Differential privacy (clipping + Gaussian noise) | `differential_privacy.py` | Implemented and tested (formal privacy accounting pending) |
 | Gradient quantization (symmetric uniform, 2-32 bits) | `optimization.py` | Implemented and tested |
 | Gradient sparsification (Top-K) | `optimization.py` | Implemented and tested |
-| Unit tests | `tests/` | 175 tests, all passing locally |
+| Client privacy pipeline (clip, noise, quantize, sparsify, CKKS input) | `privacy_pipeline.py` | Implemented and tested (integration) |
+| Performance benchmark | `benchmark_pipeline.py` | Implemented; results below |
+| Unit and integration tests | `tests/` | 250 tests, all passing locally |
 
 ## Implemented Features
 
@@ -100,9 +102,12 @@ Test files:
   Gaussian noise output, invalid privacy parameters.
 - `tests/test_optimization.py`: quantization correctness, bit widths 2-32,
   negative and zero values, Top-K correctness, shape preservation, invalid inputs.
+- `tests/test_privacy_pipeline.py`: end-to-end pipeline integration (see below).
+- `tests/test_benchmark_pipeline.py`: benchmark smoke test.
 
-Latest local result (all Module 2 tests): `175 passed`
-(encryption 29, aggregation 34, differential privacy 6, optimization 106).
+Latest local result (all Module 2 tests, `python -m pytest module2_privacy/tests/ -v`):
+`250 passed` (encryption 29, aggregation 34, differential privacy 6,
+optimization 106, privacy pipeline 73, benchmark 2).
 
 ## Demo: Sample Input / Output
 
@@ -149,7 +154,9 @@ print(decrypt_model_weights(ctx, encrypted_avg))  # ~[0.25, 0.35]
 - [ ] Differential privacy: formal privacy accounting across rounds.
 - [x] Gradient quantization and sparsification (`optimization.py`).
 - [ ] Error feedback (carry the sparsification residual into the next round).
-- [ ] Decide how compression combines with CKKS encryption and DP in the client pipeline.
+- [x] Client pipeline combining DP, compression and CKKS input (`privacy_pipeline.py`).
+- [ ] Remaining pipeline integration tasks: see "Remaining Integration Tasks" in the
+      Privacy Pipeline section.
 - [ ] Key management: distributing the public context and keeping the secret key off the server.
 - [ ] Check that all client updates share the same encryption context
       (currently the caller's responsibility).
@@ -260,4 +267,187 @@ restored = dequantize_gradients(levels, scale)                 # receiver side
 
 Note: these are lossy compressions. Quantized integer levels are not directly
 compatible with CKKS encryption, so dequantize before calling `encrypt_model_weights`.
-How compression, DP and encryption are ordered in the client pipeline is still to be decided.
+The client-side ordering of DP, compression and encryption is implemented in `privacy_pipeline.py` (see below).
+
+## Privacy Pipeline (`privacy_pipeline.py`)
+
+### Architecture
+
+```text
+ CLIENT (holds raw update + secret key)                          SERVER (public context only)
+ ┌──────────────────────────────────────────────────────────┐
+ │ raw update (any shape)                                   │
+ │   1. validate     optimization._validate_gradients       │
+ │   2. L2 clip      differential_privacy (max_norm)        │
+ │   3. Gauss noise  differential_privacy.add_gaussian_noise│
+ │   4. quantize     optimization.quantize_gradients        │
+ │      dequantize   optimization.dequantize_gradients      │
+ │   5. Top-K        optimization.top_k_sparsify            │
+ │   6. CKKS input   dense flat list -> encrypt_model_weights ──► encrypted_fedavg ──► key holder
+ │                                                          │    (fhe_aggregation)    decrypts
+ │   residual (noisy - sent) kept locally                   │                         aggregate
+ └──────────────────────────────────────────────────────────┘
+```
+
+The pipeline re-implements nothing. Each stage calls the existing Module 2
+function, and the pipeline only connects them and records what each did.
+
+### Component execution order
+| # | Stage | Function reused | Output |
+|---|---|---|---|
+| 1 | Validate | `optimization._validate_gradients` | float64 array, shape kept |
+| 2 | Clip (L2 ≤ `max_norm`) | `differential_privacy.add_gaussian_noise` (clips internally) or `clip_gradients` when noise is off | clipped array |
+| 3 | Gaussian noise | `differential_privacy.add_gaussian_noise` | noisy array, `noise_std` |
+| 4 | Quantize, then dequantize | `optimization.quantize_gradients` / `dequantize_gradients` | int levels + scale, then floats |
+| 5 | Top-K sparsify | `optimization.top_k_sparsify` | dense array with zeros + mask |
+| 6 | Prepare for CKKS | `PipelineResult.to_ckks_input()` → `encryption.encrypt_model_weights` (`encrypt_result`) | flat list of Python floats |
+
+Stages 2–5 can be configured or turned off: `add_noise=False`, `num_bits=None` or `sparsity_ratio=None`.
+
+### Numerical compatibility between stages
+- **Quantization → CKKS:** each client has its own `scale`, so integer levels from
+  different clients are not comparable. Averaging raw levels would be wrong; a test
+  shows two clients with identical levels but different scales. The pipeline
+  therefore **dequantizes** (`level * scale`) before encryption.
+- **Quantization → Top-K:** Top-K runs on the dequantized values, so every kept
+  value is exactly `level * scale`. Values with the same level are tied, and ties
+  are broken by position.
+- **Sparse → CKKS:** encrypted FedAvg adds vectors position by position, so all
+  clients must send equal-length, aligned vectors. The CKKS input is the
+  **dense** flattened update with zeros at dropped positions. Sparsity does
+  **not** shrink the ciphertext.
+- **Shape:** `PipelineResult.update` and `.residual` keep the input shape. The CKKS
+  input is the row-major (`ravel`) flattening, so reshape the decrypted aggregate
+  with `result.shape`.
+
+### Sparse representation (plaintext transport)
+`PipelineResult.to_sparse_payload()` returns:
+```text
+{"shape": tuple, "indices": uint32 flat indices (sorted) or None = all positions,
+ "values": int levels (if quantized) or float64, "scale": float or None, "num_bits": int or None}
+```
+`sparse_payload_to_dense(payload)` rebuilds the exact dense update. Payload size
+is `indices.nbytes + values.nbytes + 8` (scale). For example, 1,000 values at 8 bits and 90%
+sparsity take 100×4 + 100×1 + 8 = 508 bytes, against 8,000 bytes as float64.
+This format is for unencrypted transport and storage only. It cannot be
+aggregated under CKKS without first being expanded to dense.
+
+### Nothing is discarded silently
+`PipelineResult.residual = noisy_update - sent_update` holds the dropped values
+and the quantization error, so `sent + residual == noisy update` exactly (tested). It is
+computed from the **noisy** update, so keeping it locally for error feedback does not
+re-expose the pre-noise update. The result also records `original_norm`,
+`was_clipped`, `noise_std`, `num_kept` and `num_elements`.
+
+### Privacy statement
+- Noise uses the existing classical Gaussian-mechanism calibration,
+  `sigma = max_norm * sqrt(2 ln(1.25/delta)) / epsilon`, for **one release of one update**.
+- There is **no privacy accounting** across rounds, clients or repeated releases.
+- The classical calibration is only proven for `epsilon < 1`. `PipelineConfig` raises a
+  `UserWarning` for `epsilon >= 1`.
+- **This pipeline does not claim a formal differential privacy guarantee.**
+- Quantization, sparsification and encryption come after the noise, so they don't
+  weaken whatever guarantee the noise step provides (post-processing). They also
+  add no privacy of their own.
+
+### Usage
+```python
+from privacy_pipeline import PipelineConfig, process_client_updates, encrypt_result
+from encryption import create_encryption_context
+from fhe_aggregation import encrypted_fedavg
+
+config = PipelineConfig(max_norm=1.0, epsilon=0.5, delta=1e-5, num_bits=8, sparsity_ratio=0.9)
+results = process_client_updates(client_updates, config, rng=42)   # seeded, reproducible
+ctx = create_encryption_context()
+encrypted = [encrypt_result(ctx, r) for r in results]
+aggregate = encrypted_fedavg(encrypted, sample_counts)
+```
+Demo: `python module2_privacy/privacy_pipeline.py`. With 3 clients and 4×5 updates,
+encrypted and plaintext aggregates match within about 7e-06.
+
+### Integration test results
+`python -m pytest module2_privacy/tests/test_privacy_pipeline.py -v` → **73 passed**. Coverage:
+- complete pipeline execution, including hand-checked clip → quantize → Top-K values
+- output shape for 1-D to 4-D tensors
+- finite outputs, and CKKS input made of plain Python floats
+- sparse payload round trips for every stage combination, and payload size
+- reproducible noise (same seed or generator gives identical output; different seeds differ)
+- independent noise per client
+- noise standard deviation matching `noise_std`
+- compatibility with `encrypt_model_weights` / `decrypt_model_weights`, and with
+  `encrypted_fedavg` on a public-context server
+- input sizes 1 to 20,000, including inputs longer than one ciphertext
+- invalid updates, configs, random generators and client lists
+
+Full suite: **250 passed** (no regressions in the 175 earlier tests).
+
+## Performance Evaluation (`benchmark_pipeline.py`)
+
+### How to reproduce
+```bash
+python module2_privacy/benchmark_pipeline.py --output module2_privacy/benchmark_results.json
+```
+- Simulated client updates: `normal(0, 0.01)`, 5 clients per size, fixed seeds.
+- Settings: `epsilon=0.5`, `delta=1e-5`, `max_norm=1.0`, 8-bit quantization, sparsity 0.9.
+- Each timing is the median of 5 runs after 1 warm-up, per client update.
+  "FedAvg all" is one aggregation over all 5 clients.
+- "Baseline" = validate + clip + noise. "Optimized" = baseline + quantization + Top-K.
+- Raw results are saved in [`benchmark_results.json`](benchmark_results.json).
+- TenSEAL prints a notice that some operations are disabled for inputs longer than 4096 values.
+  This doesn't affect encryption or FedAvg.
+
+### Test setup
+| Item | Value |
+|---|---|
+| CPU | AMD Ryzen 5 5600H (6 cores / 12 threads) |
+| RAM | 7.3 GB usable |
+| OS | Windows 11 Home Single Language (10.0.26200) |
+| Python / NumPy / TenSEAL | 3.12.0 / 1.26.4 / 0.3.18 |
+| CKKS | `poly_modulus_degree=8192`, `coeff_mod_bit_sizes=[60,40,40,60]`, scale 2^40 |
+
+Run on a laptop in single-process mode, with no CPU pinning and other applications open.
+Run-to-run variation was not measured (one run of 5 repeats per size). Use the numbers to compare orders of magnitude, not exact values.
+
+### Results (actual run, 2026-12-25)
+| Values per update | Baseline (ms) | Optimized (ms) | Quantize (ms) | Top-K (ms) | Encrypt (ms) | FedAvg 5 clients (ms) | float64 size | Compressed payload | CKKS ciphertext | Relative L2 error of compression |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | 0.123 | 0.350 | 0.079 | 0.189 | 14.23 | 14.38 | 7.8 KB | 508 B | 323.8 KB | 0.754 |
+| 10,000 | 0.618 | 2.312 | 0.137 | 1.831 | 48.43 | 36.62 | 78.1 KB | 4.9 KB | 970.6 KB | 0.748 |
+| 100,000 | 7.925 | 25.431 | 1.982 | 22.512 | 396.69 | 285.43 | 781.2 KB | 48.8 KB | 7.9 MB | 0.749 |
+
+### What the measurements show
+- **Payload size:** 8-bit quantization with 90% Top-K cuts the plaintext payload
+  about 16× compared with float64 (7.8 KB → 508 B for 1,000 values).
+- **Processing time:** the optimization stages make client processing about 3× slower than the
+  baseline. Top-K dominates because it sorts all values (`O(n log n)`). Quantization is cheap.
+  Both are small next to encryption.
+- **Encryption dominates cost:** CKKS encryption takes 16–41× longer than the whole optimized pipeline (14.2 ms vs 0.35 ms at 1,000 values; 397 ms vs 25 ms at 100,000).
+- **Ciphertext size:** a serialized ciphertext is about 10–41× larger than the float64 update (41× at 1,000 values, 12× at 10,000, 10× at 100,000), and sparsity
+  doesn't reduce it because the encrypted vector is dense. So under CKKS, compression currently
+  saves **no** bandwidth. It only helps on unencrypted channels or for storage.
+- **Information loss:** the relative L2 error (`‖residual‖ / ‖noisy update‖`) is about 0.75 at 90%
+  sparsity. Most of the dropped energy is noise, because at these settings the noise is much
+  larger than the signal (see limitations).
+
+### Known limitations
+- **No formal DP guarantee:** there is no privacy accounting, and the classical calibration only holds for `epsilon < 1`.
+- **Local DP noise overwhelms the signal:** with `max_norm=1`, `epsilon=0.5` and `delta=1e-5`, the
+  per-coordinate noise std is about 9.69, while a clipped update has total L2 norm ≤ 1. Model
+  utility would be very poor. Adding the noise centrally, or across clients under
+  secure aggregation (`sigma / n` per client), would be needed. This is a design decision.
+- **Compression doesn't shrink CKKS traffic:** ciphertexts are dense and fixed-size per 4096 slots.
+- **Top-K is chosen across the whole tensor:** small layers may lose all their entries
+  in a flattened multi-layer update.
+- **Top-K on noisy values** mostly selects large noise draws. The signal is not preferentially kept.
+- **Residual not used yet:** error feedback is not implemented.
+- **Benchmark scope:** one machine, simulated Gaussian updates, single process, no network
+  transfer times, and no real model or accuracy measurement.
+
+### Remaining Integration Tasks
+- [ ] Agree the update format (shape and dtype per layer) with Module 1 (client training).
+- [ ] Agree the transport and serialization format, and the public-context distribution, with Module 3.
+- [ ] Decide between local and central/distributed DP, and add privacy accounting (e.g. RDP).
+- [ ] Error feedback using `PipelineResult.residual`.
+- [ ] Per-layer Top-K, and a faster selection (`argpartition`) for large updates.
+- [ ] Measure model accuracy with the pipeline on a real FL task.
+- [ ] Benchmark serialization and network transfer, and larger CKKS parameters if needed.

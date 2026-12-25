@@ -1,0 +1,71 @@
+{
+  "environment": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "processor": "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD",
+    "logical_cpus": 12,
+    "python": "3.12.0",
+    "numpy": "1.26.4",
+    "tenseal": "0.3.18",
+    "ckks": "poly_modulus_degree=8192, coeff_mod_bit_sizes=[60,40,40,60], scale=2**40"
+  },
+  "settings": {
+    "epsilon": 0.5,
+    "delta": 1e-05,
+    "max_norm": 1.0,
+    "num_bits": 8,
+    "sparsity_ratio": 0.9,
+    "repeats": 5,
+    "seed": 0,
+    "update_distribution": "normal(0, 0.01)"
+  },
+  "results": [
+    {
+      "size": 1000,
+      "clients": 5,
+      "baseline_pipeline_ms": 0.1233199960552156,
+      "optimized_pipeline_ms": 0.35020000068470836,
+      "quantization_ms": 0.07855999283492565,
+      "sparsification_ms": 0.18857999239116907,
+      "dense_float64_bytes": 8000,
+      "dense_float32_bytes": 4000,
+      "payload_bytes": 508,
+      "kept_values": 100,
+      "compression_relative_l2_error": 0.7541996778877013,
+      "encryption_ms": 14.232059998903424,
+      "fedavg_all_clients_ms": 14.383499976247549,
+      "ciphertext_bytes": 331569
+    },
+    {
+      "size": 10000,
+      "clients": 5,
+      "baseline_pipeline_ms": 0.6181000033393502,
+      "optimized_pipeline_ms": 2.3124600062146783,
+      "quantization_ms": 0.13717999681830406,
+      "sparsification_ms": 1.8311800085939467,
+      "dense_float64_bytes": 80000,
+      "dense_float32_bytes": 40000,
+      "payload_bytes": 5008,
+      "kept_values": 1000,
+      "compression_relative_l2_error": 0.7480955647659382,
+      "encryption_ms": 48.43402000842616,
+      "fedavg_all_clients_ms": 36.621700040996075,
+      "ciphertext_bytes": 993888
+    },
+    {
+      "size": 100000,
+      "clients": 5,
+      "baseline_pipeline_ms": 7.925079995766282,
+      "optimized_pipeline_ms": 25.43077999725938,
+      "quantization_ms": 1.9820400048047304,
+      "sparsification_ms": 22.512259997893125,
+      "dense_float64_bytes": 800000,
+      "dense_float32_bytes": 400000,
+      "payload_bytes": 50008,
+      "kept_values": 10000,
+      "compression_relative_l2_error": 0.748783331543068,
+      "encryption_ms": 396.6912800096907,
+      "fedavg_all_clients_ms": 285.43400001944974,
+      "ciphertext_bytes": 8283392
+    }
+  ]
+}

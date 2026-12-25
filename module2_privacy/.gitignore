@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# FHE key material: never commit (see key_management.py)
+*.m2sk
+*.seckey

@@ -24,7 +24,8 @@ Implement privacy-preserving mechanisms for federated learning.
 | Gradient sparsification (Top-K) | `optimization.py` | Implemented and tested |
 | Client privacy pipeline (clip, noise, quantize, sparsify, CKKS input) | `privacy_pipeline.py` | Implemented and tested (integration) |
 | Performance benchmark | `benchmark_pipeline.py` | Implemented; results below |
-| Unit and integration tests | `tests/` | 250 tests, all passing locally |
+| FHE key management (public/secret separation, server-side encrypted aggregation, aggregate-only decryption) | `key_management.py` | Prototype implemented and tested; not production-ready |
+| Unit and integration tests | `tests/` | 361 tests, all passing locally |
 
 ## Implemented Features
 
@@ -104,10 +105,14 @@ Test files:
   negative and zero values, Top-K correctness, shape preservation, invalid inputs.
 - `tests/test_privacy_pipeline.py`: end-to-end pipeline integration (see below).
 - `tests/test_benchmark_pipeline.py`: benchmark smoke test.
+- `tests/test_key_management.py`: public/secret context separation, serialization,
+  invalid and incompatible contexts and ciphertexts, permitted metadata,
+  server-side aggregation without a secret key, unauthorized decryption,
+  secret-key storage, regression of existing functions.
 
 Latest local result (all Module 2 tests, `python -m pytest module2_privacy/tests/ -v`):
-`250 passed` (encryption 29, aggregation 34, differential privacy 6,
-optimization 106, privacy pipeline 73, benchmark 2).
+`361 passed` (encryption 29, aggregation 34, differential privacy 6,
+optimization 106, privacy pipeline 73, benchmark 2, key management 111).
 
 ## Demo: Sample Input / Output
 
@@ -157,9 +162,9 @@ print(decrypt_model_weights(ctx, encrypted_avg))  # ~[0.25, 0.35]
 - [x] Client pipeline combining DP, compression and CKKS input (`privacy_pipeline.py`).
 - [ ] Remaining pipeline integration tasks: see "Remaining Integration Tasks" in the
       Privacy Pipeline section.
-- [ ] Key management: distributing the public context and keeping the secret key off the server.
-- [ ] Check that all client updates share the same encryption context
-      (currently the caller's responsibility).
+- [x] Key management: public/secret context separation and serialization (`key_management.py`).
+- [x] Detect updates encrypted under a different key (key fingerprints in envelopes) and incompatible parameters or ciphertexts.
+- [ ] Key-management integration requirements: see the Key Management section.
 - [ ] Integration with Module 1 (client training) and Module 3 (swarm / orchestration) interfaces.
 - [ ] Performance benchmarks (encryption time, ciphertext size, aggregation time vs. number of clients).
 
@@ -451,3 +456,169 @@ Run-to-run variation was not measured (one run of 5 repeats per size). Use the n
 - [ ] Per-layer Top-K, and a faster selection (`argpartition`) for large updates.
 - [ ] Measure model accuracy with the pipeline on a real FL task.
 - [ ] Benchmark serialization and network transfer, and larger CKKS parameters if needed.
+
+## FHE Key Management (`key_management.py`)
+
+> **Status: prototype.** These checks enforce the protocol against configuration mistakes
+> and against a server that follows the protocol but tries to learn more. They are **not**
+> cryptographic protection against a malicious server and have not had a security review.
+> See [Key management limitations](#key-management-limitations).
+
+### Intended architecture
+1. Clients encrypt updates with the shared **public** CKKS context.
+2. The aggregation server (Module 3) receives the encrypted updates.
+3. The server validates the permitted metadata and context and ciphertext compatibility.
+4. The server aggregates with `encrypted_fedavg` **without decrypting** any update. It holds
+   only the public context, and `aggregate_updates` refuses to run with a context that contains a secret key.
+5. Only the authorized decryptor (`KeyAuthority`) can decrypt, and only **aggregates**.
+   Individual client updates are never decrypted.
+
+```text
+            ┌──────────────────────────────────────────┐
+            │ KeyAuthority (authorized decryptor)      │  holds the SECRET key
+            │ decrypt_aggregate(): aggregates only,    │  never sends it anywhere
+            │ >= min_clients, once per round           │
+            └──────┬──────────────────────────▲────────┘
+  public context   │                          │ "aggregate" envelope
+  + fingerprint    │                          │ (still encrypted)
+ (trusted channel) ▼                          │
+  ┌──────────────────────┐  "update"   ┌──────┴───────────────────────────┐
+  │ Clients (Module 1)   │  envelopes  │ Aggregation server (Module 3)    │
+  │ public context only  │ ──────────► │ public context only              │
+  │ encrypt + seal_update│             │ aggregate_updates(): validate    │
+  │ cannot decrypt       │             │ metadata + compatibility, then   │
+  └──────────────────────┘             │ encrypted_fedavg; cannot decrypt │
+                                       └──────────────────────────────────┘
+```
+
+### Public and secret key responsibilities
+| Role | Holds | Can | Cannot |
+|---|---|---|---|
+| Key authority (`KeyAuthority`) | private context (secret key) | create keys, export the public context, decrypt **aggregate** envelopes that pass its policy, store its key encrypted | decrypt individual update envelopes (refused); decrypt the same round twice (refused) |
+| Client | public context | encrypt and `seal_update` its own update | decrypt anything (no secret key) |
+| Aggregation server | public context | `aggregate_updates`: validate and aggregate encrypted updates | decrypt anything; run with a secret-key context (refused) |
+
+### Why contexts need explicit checks
+In TenSEAL, contexts are **not interchangeable**. If you load a ciphertext into a different
+context with the same parameters, it raises **no error** and decrypts to garbage (about 1e31).
+This was verified on TenSEAL 0.3.18, and `test_raw_tenseal_silently_decrypts_garbage_under_wrong_key`
+records it. Every check therefore uses both a key **fingerprint** and the **parameters**:
+
+| Check | Function | Rejects with |
+|---|---|---|
+| Same key | `context_fingerprint` (SHA-256 of the public key), checked in every envelope | `KeyMismatchError` |
+| Same CKKS parameters (scheme, polynomial degree, total modulus bits, levels, global scale) | `context_parameters`, `check_context_compatibility`, `load_public_context(expected_parameters=...)` | `IncompatibleContextError` |
+| Fresh, compatible ciphertext (top data level, context scale, 2 polynomials, not transparent, same degree) | `check_ciphertext_compatibility` (in `seal_update` and on the server) | `IncompatibleContextError` |
+
+### Envelope format and permitted metadata
+`b"M2EV1"` + 32-byte key fingerprint + 4-byte header length + JSON header + CKKS ciphertext.
+Only these header fields are allowed, and unknown or missing fields are rejected:
+
+| Envelope | Fields |
+|---|---|
+| `update` (client → server) | `kind`, `client_id` (1–64 chars `[A-Za-z0-9_.-]`), `round_id` (int ≥ 0), `num_samples` (int > 0), `length` |
+| `aggregate` (server → authority) | `kind`, `round_id`, `num_clients`, `client_ids`, `sample_counts`, `contributors` (SHA-256 of each client envelope), `length` |
+
+The header is **plaintext and unsigned**. It must not contain sensitive data.
+
+### Server-side validation (`aggregate_updates`)
+1. The context is public (`SecretKeyExposureError` if it has a secret key), is usable CKKS,
+   and matches `expected_fingerprint` if given.
+2. There are at least `min_clients` envelopes (default 2).
+3. For each envelope:
+   - `kind == "update"` and only permitted metadata
+   - the same key fingerprint as the server context
+   - a matching `round_id`
+   - a unique `client_id`
+   - not a replayed (byte-identical) envelope
+   - its length matches its metadata and the other clients
+   - the ciphertext loads and passes `check_ciphertext_compatibility`
+4. `encrypted_fedavg(vectors, num_samples)` runs, and the result is returned as an `aggregate` envelope. Nothing is decrypted.
+
+### Authorized decryption (`KeyAuthority.decrypt_aggregate`)
+It decrypts only if all of these hold:
+- the envelope kind is `aggregate`; an individual update raises `UnauthorizedDecryptionError`
+- the envelope is under the authority's own key
+- the metadata is consistent: counts match, no duplicate clients or contributors
+- `num_clients >= min_clients` (default 2, minimum 2). This is enforced even if the server was configured with `min_clients=1`.
+- optionally, no client's share of the samples exceeds `max_client_weight_share`
+- the round matches `expected_round_id`, if given
+- the round has not been decrypted before. This blocks differencing, where aggregate(A,B,C) minus aggregate(B,C) would reveal A.
+
+There is **no** generic `decrypt` method on `KeyAuthority`.
+
+### Serialization workflow
+1. **Key authority:** `authority = KeyAuthority()`, then `fp = authority.save_public_context("public.ctx")`.
+   Publish `fp` over a trusted channel.
+2. **Clients and server:** `ctx = load_public_context_file("public.ctx", expected_fingerprint=fp, expected_parameters={...})`.
+   This refuses corrupted, non-CKKS, secret-key-bearing, wrong-key or wrong-parameter contexts.
+3. **Client:** `env = seal_update(encrypt_result(ctx, pipeline_result), client_id, round_id, num_samples)`.
+4. **Server:** `agg = aggregate_updates(envelopes, ctx, round_id, expected_fingerprint=fp)`.
+5. **Key authority:** `values = authority.decrypt_aggregate(agg, expected_round_id=round_id)`.
+6. **Optional key persistence:** `authority.save("/outside/repo/authority.m2sk", passphrase)`, using scrypt and AES-256-GCM.
+   The passphrase comes from a prompt, OS keystore or secret manager, never from code or config.
+   `.m2sk` files are refused inside a git working tree and are listed in `.gitignore`.
+
+The public context holds only the public key by default (464,855 bytes in the demo run).
+Galois keys (about 33 MB) and relinearization keys are left out because FedAvg doesn't need them.
+
+The demo is `python module2_privacy/key_management.py`. In the actual run, 3 clients were aggregated by a
+public-context server, the decrypted aggregate `[0.55, 0.650001, 0.750001]` matched the expected
+`[0.55, 0.65, 0.75]`, and these were refused: decrypting an individual update
+(`UnauthorizedDecryptionError`), decrypting the same round twice (`UnauthorizedDecryptionError`),
+and server aggregation with a private context (`SecretKeyExposureError`).
+
+### Errors
+| Situation | Error |
+|---|---|
+| Missing, wrong-type, corrupted or truncated context; BFV or unscaled CKKS context | `InvalidContextError` |
+| Different CKKS parameters or scale; non-fresh, transparent or incompatible ciphertext | `IncompatibleContextError` |
+| Different key (fingerprint mismatch) | `KeyMismatchError` |
+| Secret key in a "public" context, a private context given to the server, or a secret file inside a git repo | `SecretKeyExposureError` |
+| Malformed or corrupted envelope or ciphertext, wrong passphrase, tampered secret file | `InvalidPayloadError` |
+| Unknown, missing or invalid metadata; wrong round; duplicate client or replay; length mismatch; too few clients at the server | `MetadataError` (subclass of `InvalidPayloadError`) |
+| Decrypting an individual update, too few clients, weight share too high, wrong round, or round already decrypted | `UnauthorizedDecryptionError` |
+
+### Tests (`tests/test_key_management.py`, 111 passed)
+- public/secret separation, export and load, file round trip
+- invalid contexts: missing, corrupted, BFV, no scale, secret-key-bearing, wrong fingerprint, wrong parameters
+- incompatible contexts and non-fresh ciphertexts
+- permitted metadata, including rejecting extra fields
+- server aggregation with a public context; the server refuses a private context and cannot decrypt client updates or the aggregate
+- server rejection of wrong key, wrong round, duplicate client, replay, length mismatch, corrupted ciphertext and too few clients
+- unauthorized decryption: individual update, second decryption of a round, single-client aggregate, weight cap, wrong key, inconsistent metadata
+- the full privacy-pipeline workflow
+- secret-key storage: encrypted, randomized, wrong passphrase, tampering, git-repo refusal
+- regression of the existing encryption and aggregation functions
+
+### Key management limitations
+- **Not cryptographically enforced against a malicious server.** Envelope metadata is not
+  signed. A malicious server can relabel one client's ciphertext as an "aggregate" of fake
+  clients, and the authority will decrypt it. `test_limitation_forged_aggregate_metadata_is_not_detected`
+  demonstrates this. Fixing it requires authenticated clients (signatures) plus verifiable
+  aggregation, or **threshold or multi-key decryption** so that no single party can decrypt alone.
+- **Sybil and weighting attacks.** Without client authentication, a server can add fake
+  clients (e.g. encrypted zeros) or skew sample counts to isolate one client.
+  `max_client_weight_share` limits the skew only when the reported counts are honest.
+- **The single key authority is fully trusted.** If it receives an individual ciphertext by
+  another route, it holds the key and could decrypt it outside this API.
+- **Round tracking is in memory only.** It is lost when the authority restarts, so it needs persistent storage.
+- **Python is not a secure enclave.** The name-mangled attribute, the `repr` guard and the pickle refusal
+  prevent accidental exposure only. Key material can't be reliably wiped from memory.
+- **No key rotation, revocation or expiry.**
+- **No transport security.** TLS and message authentication are out of scope for Module 2.
+- **Passphrase protection** checks only length. Production use needs a KMS, HSM or OS keystore.
+  On Windows, `chmod 0o600` has limited effect.
+- **Parameters:** the CKKS parameters (`poly_modulus_degree=8192`, 200-bit modulus, scale 2^40)
+  are the existing Module 2 choice and have not been independently reviewed for a target security level.
+- **No formal privacy guarantee.** Encryption hides individual updates from the server, but the
+  decrypted aggregate is visible to the authority. The DP noise has no privacy accounting (see the Privacy Pipeline section).
+
+### Remaining integration requirements
+- [ ] Decide who operates the `KeyAuthority`. It must not be the aggregation server.
+- [ ] Choose the trusted channel for the public context and fingerprint, with Module 3.
+- [ ] Have Module 1 clients produce `seal_update` envelopes, and the Module 3 server call `aggregate_updates`.
+- [ ] Add client authentication and signed envelopes. Then the authority can verify contributors.
+- [ ] Evaluate threshold or multi-key CKKS (not supported by TenSEAL) to remove the single trusted decryptor.
+- [ ] Store the authority's decrypted-round log persistently, and define key rotation.
+- [ ] Integrate with a production secret store, and have the parameters and design security-reviewed.
